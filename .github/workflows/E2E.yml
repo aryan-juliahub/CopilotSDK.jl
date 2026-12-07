@@ -21,8 +21,8 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     env:
       COPILOT_SDK_E2E: '1'
-      COPILOT_SDK_E2E_CACHE: ${{ github.workspace }}/../e2e-cache/harness
-      COPILOT_CLI_EXTRACT_DIR: ${{ github.workspace }}/../e2e-cache/runtime
+      COPILOT_SDK_E2E_CACHE: ${{ github.workspace }}/.e2e-cache/harness
+      COPILOT_CLI_EXTRACT_DIR: ${{ github.workspace }}/.e2e-cache/runtime
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -52,3 +52,5 @@ jobs:
       - name: Download runtime
         run: julia --project -e 'using CopilotSDK; println(download_runtime())'
       - uses: julia-actions/julia-runtest@v1
+        with:
+          coverage: false
