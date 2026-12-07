@@ -1,0 +1,54 @@
+name: E2E
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  e2e:
+    name: E2E (replayed) - ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    env:
+      COPILOT_SDK_E2E: '1'
+      COPILOT_SDK_E2E_CACHE: ${{ github.workspace }}/../e2e-cache/harness
+      COPILOT_CLI_EXTRACT_DIR: ${{ github.workspace }}/../e2e-cache/runtime
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: '1'
+      - uses: julia-actions/cache@v2
+      - name: Cache keys
+        id: keys
+        shell: bash
+        run: |
+          echo "runtime=$(grep -oE 'RUNTIME_VERSION = "[^"]+"' src/runtime_download.jl | cut -d'"' -f2)" >> "$GITHUB_OUTPUT"
+          echo "harness=$(grep -oE 'UPSTREAM_COMMIT = "[^"]+"' test/e2e/harness.jl | cut -d'"' -f2)" >> "$GITHUB_OUTPUT"
+      - name: Cache upstream harness and snapshots
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.COPILOT_SDK_E2E_CACHE }}
+          key: e2e-harness-${{ runner.os }}-${{ steps.keys.outputs.harness }}
+      - name: Cache Copilot runtime
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.COPILOT_CLI_EXTRACT_DIR }}
+          key: copilot-runtime-${{ runner.os }}-${{ runner.arch }}-${{ steps.keys.outputs.runtime }}
+      - uses: julia-actions/julia-buildpkg@v1
+      - name: Download runtime
+        run: julia --project -e 'using CopilotSDK; println(download_runtime())'
+      - uses: julia-actions/julia-runtest@v1
