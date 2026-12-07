@@ -21,23 +21,18 @@ function exit_plan_mode_flow(ctx)
                                  ev.data["summary"] == PLAN_SUMMARY, session; timeout=30)
     completed = next_event(ev -> ev.type == "exit_plan_mode.completed" && ev.data["approved"] === true &&
                                  ev.data["selectedAction"] == "interactive", session; timeout=30)
-    try
-        SessionRpc.Mode.set(session; mode="plan")
-        response = send_and_wait(session, PLAN_PROMPT; timeout=30)
-        length(requests) == 1 || return false
-        req = requests[1]
-        done = fetch(completed)
-        return response !== nothing && req["summary"] == PLAN_SUMMARY &&
-               req["actions"] == ["autopilot", "interactive", "exit_only"] &&
-               req["recommendedAction"] == "interactive" && get(req, "planContent", nothing) !== nothing &&
-               invocation_ids == [session.session_id] && fetch(requested).data["summary"] == PLAN_SUMMARY &&
-               done.data["feedback"] == "Approved by the Python E2E test"
-    catch
-        return false
-    finally
-        close(requested)
-        close(completed)
-    end
+    SessionRpc.Mode.set(session; mode="plan")
+    response = send_and_wait(session, PLAN_PROMPT; timeout=30)
+    @test response !== nothing
+    @test length(requests) == 1
+    req = requests[1]
+    @test req["summary"] == PLAN_SUMMARY
+    @test req["actions"] == ["autopilot", "interactive", "exit_only"]
+    @test req["recommendedAction"] == "interactive"
+    @test get(req, "planContent", nothing) !== nothing
+    @test invocation_ids == [session.session_id]
+    @test fetch(requested).data["summary"] == PLAN_SUMMARY
+    @test fetch(completed).data["feedback"] == "Approved by the Python E2E test"
 end
 
 function auto_mode_switch_flow(ctx)
@@ -56,16 +51,15 @@ function auto_mode_switch_flow(ctx)
     model_change = next_event(ev -> ev.type == "session.model_change" &&
                                     ev.data["cause"] == "rate_limit_auto_switch", session; timeout=30)
     idle = next_event(ev -> ev.type == "session.idle", session; timeout=30)
-    try
-        isempty(send(session, AUTO_MODE_PROMPT)) && return false
-        fetch(requested); fetch(completed); fetch(model_change); fetch(idle)
-        return length(requests) == 1 && requests[1]["errorCode"] == "user_weekly_rate_limited" &&
-               requests[1]["retryAfterSeconds"] == 1 && invocation_ids == [session.session_id]
-    catch
-        return false
-    finally
-        foreach(close, (requested, completed, model_change, idle))
-    end
+    @test !isempty(send(session, AUTO_MODE_PROMPT))
+    @test fetch(requested).type == "auto_mode_switch.requested"
+    @test fetch(completed).type == "auto_mode_switch.completed"
+    @test fetch(model_change).type == "session.model_change"
+    @test fetch(idle).type == "session.idle"
+    @test length(requests) == 1
+    @test requests[1]["errorCode"] == "user_weekly_rate_limited"
+    @test requests[1]["retryAfterSeconds"] == 1
+    @test invocation_ids == [session.session_id]
 end
 
 E2E.e2e_file("mode_handlers") do ctx
@@ -75,15 +69,12 @@ E2E.e2e_file("mode_handlers") do ctx
                                                    "telemetry" => "https://localhost:1/telemetry"),
                                "analytics_tracking_id" => "mode-handler-tracking-id"))
 
-    # Runtime 1.0.122 sends the plan-mode notice as a `developer` message the 1.0.99 snapshot lacks.
     e2e_test(ctx, "should_invoke_exit_plan_mode_handler_when_model_uses_tool") do
-        @test_broken exit_plan_mode_flow(ctx)
+        exit_plan_mode_flow(ctx)
     end
 
-    # Runtime 1.0.122 defaults to a model the snapshot's 429 fixture doesn't target, and pinning
-    # claude-sonnet-5 sends its model call to an endpoint the 1.0.99 replay proxy 404s.
     e2e_test(ctx, "should_invoke_auto_mode_switch_handler_when_rate_limited") do
-        @test_broken auto_mode_switch_flow(ctx)
+        auto_mode_switch_flow(ctx)
     end
 end
 end

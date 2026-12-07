@@ -9,13 +9,13 @@ auto_session(ctx, client=ctx.client; capi=nothing) =
     e2e_session(ctx, client; on_permission_request=approve_all, model="auto",
                 (capi === nothing ? (;) : (; github=(; capi)))...)
 
-# Runtime drift: 1.0.122 resolves the `auto` model through CAPI `/meta`, which the pinned
-# harness answers 501 unless a test installs a fixture; the 1.0.99-era tests never do.
+# Runtime drift: 1.0.122 offers `auto` only when CAPI `/meta` lists auto tiers, and the
+# 1.0.99-era snapshots record a model catalog with none.
 function meta_drift(f)
     try
         f()
     catch err
-        occursin("No explicit /meta fixture", sprint(showerror, err)) || rethrow()
+        occursin("Auto is unavailable for this account", sprint(showerror, err)) || rethrow()
         @test_broken false
     end
 end

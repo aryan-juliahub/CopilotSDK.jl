@@ -9,13 +9,6 @@ catch err
     sprint(showerror, err)
 end
 
-# Serves the replayed /models catalog from /meta, where runtime 1.0.122 reads it.
-function serve_meta_catalog(ctx)
-    models = E2E.JSON.parse(E2E.http("GET", ctx.proxy.url * "/models"))
-    E2E.http("POST", ctx.proxy.url * "/meta-response-config";
-             body=Dict("statusCode" => 200, "body" => Dict("models" => models)))
-end
-
 E2E.e2e_file("client"; client=false) do ctx
     stdio(; kwargs...) = CopilotClient(; runtime=for_spawned_stdio(; path=ctx.cli_path, base_directory=ctx.home_dir,
                                                                     kwargs...),
@@ -105,7 +98,6 @@ E2E.e2e_file("client"; client=false) do ctx
     end
 
     e2e_test(ctx, "should_list_models_when_authenticated") do
-        serve_meta_catalog(ctx)
         client = proxied()
         try
             E2E.e2e_start!(client)
@@ -125,7 +117,6 @@ E2E.e2e_file("client"; client=false) do ctx
     end
 
     e2e_test(ctx, "should_cache_models_list") do
-        serve_meta_catalog(ctx)
         client = proxied()
         try
             E2E.e2e_start!(client)

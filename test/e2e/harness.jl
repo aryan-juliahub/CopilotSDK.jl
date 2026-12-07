@@ -42,16 +42,27 @@ function harness_root()
     return dir
 end
 
-# Drops request messages that hold only a `<system_reminder>`: newer runtimes send it as
-# its own user message, which the pinned snapshots (recorded inline) never contain.
-const COMPAT_FROM = "strippedRuntimeNoticeOnly =\n      content === \"\" && containsRuntimeNotice(m.content);"
-const COMPAT_TO = "strippedRuntimeNoticeOnly =\n      content === \"\" &&\n      (containsRuntimeNotice(m.content) || /<system_reminder>/.test(m.content));"
+# Newer runtimes send runtime notices as their own messages (a `<system_reminder>` user
+# message, a `<mode_changed_notice>` developer message); the pinned snapshots recorded them
+# inline, where the proxy strips them. Drop such notice-only messages the same way.
+const COMPAT_PATCHES = [
+    "strippedRuntimeNoticeOnly =\n      content === \"\" && containsRuntimeNotice(m.content);" =>
+    "strippedRuntimeNoticeOnly =\n      content === \"\" &&\n      (containsRuntimeNotice(m.content) || /<system_reminder>/.test(m.content));",
+    "  } else if (typeof m.content === \"string\") {\n    content = m.content;\n  }" =>
+    "  } else if (m.role === \"developer\" && typeof m.content === \"string\") {\n    content = m.content;\n" *
+    "    strippedRuntimeNoticeOnly =\n      normalizeUserMessage(m.content) === \"\" &&\n" *
+    "      (containsRuntimeNotice(m.content) || /<system_reminder>/.test(m.content));\n" *
+    "  } else if (typeof m.content === \"string\") {\n    content = m.content;\n  }",
+]
 
 function patch_harness(file)
     src = read(file, String)
-    occursin(COMPAT_TO, src) && return
-    occursin(COMPAT_FROM, src) || error("Upstream harness changed; cannot apply the replay compat patch to $file")
-    write(file, replace(src, COMPAT_FROM => COMPAT_TO))
+    for (from, to) in COMPAT_PATCHES
+        occursin(to, src) && continue
+        occursin(from, src) || error("Upstream harness changed; cannot apply the replay compat patch to $file")
+        src = replace(src, from => to)
+    end
+    write(file, src)
 end
 
 function fetch_harness(checkout)
@@ -254,10 +265,17 @@ end
 snapshot_path(ctx::E2EContext, name) =
     joinpath(ctx.root, "snapshots", ctx.file, lowercase(replace(name, r"[^a-zA-Z0-9]" => "_")) * ".yaml")
 
+# Runtimes after 1.0.99 read the model catalog from `/meta`; serve the snapshot's `/models`.
+function serve_meta_catalog!(p::CapiProxy)
+    models = JSON.parse(http("GET", p.url * "/models"))
+    http("POST", p.url * "/meta-response-config"; body=Dict("statusCode" => 200, "body" => Dict("models" => models)))
+end
+
 function configure_for_test(ctx::E2EContext, name)
     disconnect_sessions(ctx)
     path = snapshot_path(ctx, name)
     configure!(ctx.proxy, path, ctx.work_dir)
+    serve_meta_catalog!(ctx.proxy)
     clean_dir(ctx.work_dir)
     ctx.inprocess || clean_dir(ctx.home_dir)
     return path

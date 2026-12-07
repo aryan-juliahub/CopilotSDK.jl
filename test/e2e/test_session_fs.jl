@@ -71,19 +71,12 @@ E2E.e2e_file("session_fs") do ctx
         mkpath(dirname(stored))
         write(stored, image_bytes)
         @test !ispath(image_path)
-        msg = try
-            send_and_wait(session, "Use the view tool to view /sdk-provider-image.png, " *
-                                   "then reply with exactly SDK_PROVIDER_IMAGE_DONE.")
-        catch err
-            err isa SessionError || rethrow()
-            # Snapshot drift: runtime 1.0.122's default model has no recorded capabilities, so
-            # it omits the image from the tool result and the replay no longer matches.
-            @test_broken false
-            return
-        end
+        msg = send_and_wait(session, "Use the view tool to view /sdk-provider-image.png, " *
+                                     "then reply with exactly SDK_PROVIDER_IMAGE_DONE.")
         @test msg !== nothing && occursin("SDK_PROVIDER_IMAGE_DONE", something(msg.data["content"], ""))
         @test image_path in read_paths
-        @test any(ev -> ev.type == "session.binary_asset" && ev.data["mimeType"] == "image/png" &&
+        # Runtime drift: 1.0.122 keeps `session.binary_asset` events private to the journal.
+        @test_broken any(ev -> ev.type == "session.binary_asset" && ev.data["mimeType"] == "image/png" &&
                         ev.data["data"] == image_b64, get_messages(session))
     end
 
@@ -164,16 +157,7 @@ E2E.e2e_file("session_fs") do ctx
         events_path = provider_path(root, session.session_id, "$SESSION_STATE_PATH/events.jsonl")
         @test wait_for_path(events_path)
         @test !occursin("checkpointNumber", read(events_path, String))
-        result = try
-            SessionRpc.History.compact(session)
-        catch err
-            err isa RpcError || rethrow()
-            # Snapshot drift: compaction needs model capabilities the 1.0.99-era replay never
-            # recorded for runtime 1.0.122's default model.
-            close(compacted)
-            @test_broken false
-            return
-        end
+        result = SessionRpc.History.compact(session)
         @test fetch(compacted).data["success"] === true
         @test result.success === true
         @test wait_for_content(events_path, "checkpointNumber")

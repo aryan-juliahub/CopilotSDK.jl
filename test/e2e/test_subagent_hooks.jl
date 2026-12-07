@@ -87,21 +87,16 @@ E2E.e2e_file("subagent_hooks") do ctx
             ev.agent_id === nothing && ev.type == "assistant.message" && get(ev.data, "content", nothing) == waiting_text &&
                 notify(parent_waiting)
         end
-        # Runtime 1.0.122 runs the explore agent on a Responses-API model the snapshot never
-        # recorded, so the child turn 404s and the parent's recorded follow-ups never match.
         response = try
             send_and_wait(session, "Use the task tool to spawn an explore agent that reads the file " *
                                    "subagent-test.txt in the current directory and reports its contents. " *
                                    "You must use the task tool."; timeout=180)
-        catch err
-            err isa SessionError || rethrow()
-            nothing
         finally
             notify(parent_waiting)
             unsubscribe()
         end
-        @test_broken response !== nothing && response.data["content"] == final_text
-        @test_broken timedwait(() -> stopped_ev.set, 5.0) == :ok
+        @test response !== nothing && response.data["content"] == final_text
+        @test timedwait(() -> stopped_ev.set, 5.0) == :ok
 
         @test length(start_calls) == 1
         if !isempty(start_calls)

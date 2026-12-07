@@ -550,13 +550,12 @@ E2E.e2e_file("session") do ctx
 
     e2e_test(ctx, "should_send_with_mode_property") do
         session = e2e_session(ctx; on_permission_request=approve_all)
-        user = next_event_of_type(session, "user.message"; timeout=30)
-        send(session, "Say mode ok."; agent_mode="plan")
-        data = fetch(user).data
+        send_and_wait(session, "Say mode ok."; agent_mode="plan")
+        users = filter(ev -> ev.type == "user.message", get_messages(session))
+        @test !isempty(users)
+        data = users[end].data
         @test data["content"] == "Say mode ok."
         @test data["agentMode"] == "plan"
-        abort(session)
-        @test_broken false  # snapshot drift: runtime 1.0.122 adds a plan-mode user message the 1.0.99 recording lacks
     end
 end
 end
