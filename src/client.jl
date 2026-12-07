@@ -631,7 +631,12 @@ function _handle_notification(client::CopilotClient, method::String, params)
         sid = get(params, "sessionId", nothing)
         ev = get(params, "event", nothing)
         (sid isa AbstractString && ev isa AbstractDict) || return
-        session = @lock client.lock get(client.sessions, sid, nothing)
+        session = @lock client.lock begin
+            s = get(client.sessions, sid, nothing)
+            unrouted = get(client.extras, :unrouted_events, nothing)
+            s === nothing && unrouted !== nothing && push!(unrouted, sid => ev)
+            s
+        end
         session === nothing || _dispatch_event(session, SessionEvent(ev))
     elseif method == "session.lifecycle"
         params isa AbstractDict || return

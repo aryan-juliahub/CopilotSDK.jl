@@ -12,8 +12,10 @@ function _deep_merge!(a::AbstractDict, b::AbstractDict)
     return a
 end
 
-function _open_session(client::CopilotClient, method::String, session_id::String; kwargs...)
+function _open_session(client::CopilotClient, method::String, session_id::String; server_assigned::Bool=false,
+                       kwargs...)
     setup = _session_setup(client, method, session_id, kwargs)
+    server_assigned && delete!(setup.payload, "sessionId")
     cb = setup.callbacks
     handled = Dict(t.name => t for t in setup.tools)
     session = CopilotSession(client, session_id, handled, setup.permission_handler,
@@ -29,10 +31,28 @@ function _open_session(client::CopilotClient, method::String, session_id::String
     registration === nothing ||
         @lock client.lock client.github_token_providers[registration] = (setup.github_token_provider, session_id)
     conn = _conn(client)
-    @lock client.lock client.sessions[session_id] = session
+    if server_assigned
+        @lock client.lock begin
+            client.extras[:pending_server_ids] = get(client.extras, :pending_server_ids, 0) + 1
+            get!(Vector{Pair{String,Any}}, client.extras, :unrouted_events)
+        end
+    else
+        @lock client.lock client.sessions[session_id] = session
+    end
     try
         result = something(request(conn, method, setup.payload; timeout=client.request_timeout), JsonDict())
-        returned = get(result, "sessionId", session_id)
+        returned = get(result, "sessionId", server_assigned ? nothing : session_id)
+        if server_assigned
+            returned isa AbstractString || error("$method response did not include a sessionId")
+            session.session_id = session_id = String(returned)
+            @lock client.lock begin
+                client.sessions[session_id] = session
+                registration === nothing ||
+                    (client.github_token_providers[registration] = (setup.github_token_provider, session_id))
+                _release_unrouted!(client, session)
+                server_assigned = false
+            end
+        end
         returned == session_id ||
             error("$method returned sessionId $returned but the caller requested $session_id")
         session.workspace_path = _optstr(get(result, "workspacePath", nothing))
@@ -45,12 +65,26 @@ function _open_session(client::CopilotClient, method::String, session_id::String
         setup.patch === nothing || rpc(session, "session.options.update", setup.patch)
     catch
         @lock client.lock begin
+            server_assigned && _release_unrouted!(client, nothing)
             get(client.sessions, session_id, nothing) === session && delete!(client.sessions, session_id)
             registration === nothing || delete!(client.github_token_providers, registration)
         end
         rethrow()
     end
     return session
+end
+
+# Events for a session whose id the runtime is still assigning are held until it is
+# registered, then delivered in order. Call with the client lock held.
+function _release_unrouted!(client::CopilotClient, session)
+    held = client.extras[:unrouted_events]
+    mine = session === nothing ? Pair{String,Any}[] : filter(p -> p.first == session.session_id, held)
+    session === nothing || filter!(p -> p.first != session.session_id, held)
+    remaining = client.extras[:pending_server_ids] -= 1
+    remaining == 0 && (delete!(client.extras, :unrouted_events); delete!(client.extras, :pending_server_ids))
+    for (_, ev) in mine
+        _dispatch_event(session, SessionEvent(ev))
+    end
 end
 
 const _SESSION_KWARGS_DOC = """
@@ -112,13 +146,15 @@ decision struct, a kind string, `true`/`false`, `nothing` (leave the request una
 """
     create_session(client; model=nothing, session_id=nothing, kwargs...) -> CopilotSession
 
-Open a new session. `session_id` defaults to a random UUID.
+Open a new session. `session_id` defaults to a random UUID, except for `cloud` sessions,
+which take the id the runtime assigns.
 
 $_SESSION_KWARGS_DOC
 """
 function create_session(client::CopilotClient; session_id=nothing, kwargs...)
+    server_assigned = session_id === nothing && get(kwargs, :cloud, nothing) !== nothing
     sid = session_id === nothing ? string(UUIDs.uuid4()) : String(session_id)
-    return _open_session(client, "session.create", sid; kwargs...)
+    return _open_session(client, "session.create", sid; server_assigned, kwargs...)
 end
 
 """
