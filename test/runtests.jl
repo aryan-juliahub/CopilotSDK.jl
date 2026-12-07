@@ -424,6 +424,7 @@ end
     shutdown(rt)
 end
 
+include("generated.jl")
 include("e2e.jl")
 
 end

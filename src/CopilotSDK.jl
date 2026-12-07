@@ -13,11 +13,18 @@ export CopilotClient, CopilotSession, SessionEvent, Tool, ToolInvocation, ToolRe
        PermissionInvocation, RpcError, ConnectionClosedError, CopilotTimeoutError, SessionError,
        start!, stop!, ping, get_status, list_models, list_sessions, delete_session,
        create_session, resume_session, send, send_and_wait, on, abort, disconnect,
-       define_tool, approve_all, rpc, on_lifecycle, on_notification, register_request_handler!
+       define_tool, approve_all, rpc, on_lifecycle, on_notification, register_request_handler!,
+       Rpc, ServerRpc, SessionRpc, Events, LifecycleDiagnostics,
+       CopilotObject, CopilotEnum, UnknownVariant, to_dict, from_dict, isknown
 
 include("jsonrpc.jl")
+include("wire.jl")
+include("generated/lifecycle_diagnostics.jl")
+include("generated/session_events.jl")
 include("types.jl")
 include("client.jl")
 include("session.jl")
+include("generated/rpc.jl")
+include("precompile.jl")
 
 end

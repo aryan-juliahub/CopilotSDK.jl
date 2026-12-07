@@ -7,7 +7,9 @@ One event from a session's event stream (`session.event` notification).
 
 Fields:
 - `type::String`: event type, e.g. `"assistant.message"`, `"session.idle"`.
-- `data::Dict{String,Any}`: the event payload, as sent by the runtime.
+- `data`: the payload. For event types in the schema it is the typed struct from
+  [`Events`](@ref) (e.g. `Events.AssistantMessageData`, with `data.content`); for other
+  types it is a `Dict{String,Any}`. Both read like the wire dict: `data["content"]`.
 - `id`, `timestamp`, `parent_id`: common metadata (may be `nothing`).
 - `ephemeral::Bool`: true for streaming/transient events that are not persisted.
 - `agent_id`: set when the event comes from a sub-agent.
@@ -15,7 +17,7 @@ Fields:
 """
 struct SessionEvent
     type::String
-    data::Dict{String,Any}
+    data::AbstractDict{String,Any}
     id::Union{Nothing,String}
     timestamp::Union{Nothing,String}
     parent_id::Union{Nothing,String}
@@ -24,10 +26,24 @@ struct SessionEvent
     raw::Dict{String,Any}
 end
 
-function SessionEvent(raw::AbstractDict)
+"""
+    SessionEvent(raw::AbstractDict; strict=false)
+
+Decode a wire event. The payload of a known event type becomes its [`Events`](@ref)
+struct. A payload that does not match its schema throws when `strict`; otherwise it is
+kept as a `Dict`, so a runtime newer than this SDK cannot break event delivery.
+"""
+function SessionEvent(raw::AbstractDict; strict::Bool=false)
+    type = string(get(raw, "type", ""))
     data = get(raw, "data", nothing)
-    SessionEvent(string(get(raw, "type", "")),
-                 data isa AbstractDict ? Dict{String,Any}(data) : Dict{String,Any}(),
+    strict && _check_envelope(raw)
+    T = Events.event_data_type(type)
+    payload = if T !== nothing && data isa AbstractDict
+        strict ? _decode(T, data) : _decode_lenient(T, data)
+    else
+        data isa AbstractDict ? Dict{String,Any}(data) : Dict{String,Any}()
+    end
+    SessionEvent(type, payload,
                  _optstr(get(raw, "id", nothing)),
                  _optstr(get(raw, "timestamp", nothing)),
                  _optstr(get(raw, "parentId", nothing)),
@@ -35,6 +51,38 @@ function SessionEvent(raw::AbstractDict)
                  _optstr(get(raw, "agentId", nothing)),
                  Dict{String,Any}(raw))
 end
+
+const _UUID = r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+const _TIMESTAMP = r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?$"
+
+function _check_envelope(raw::AbstractDict)
+    get(raw, "type", nothing) isa AbstractString || throw(ArgumentError("session event without a string \"type\""))
+    for (key, pattern) in (("id", _UUID), ("parentId", _UUID), ("timestamp", _TIMESTAMP), ("occurredAt", _TIMESTAMP))
+        v = get(raw, key, nothing)
+        v === nothing && continue
+        v isa AbstractString && occursin(pattern, v) ||
+            throw(ArgumentError("session event \"$key\" is malformed: $(repr(v))"))
+    end
+    for key in ("ephemeral", "checkpoint")
+        v = get(raw, key, nothing)
+        v === nothing || v isa Bool || throw(ArgumentError("session event \"$key\" must be a boolean"))
+    end
+end
+
+function _decode_lenient(T, data)
+    try
+        return _decode(T, data)
+    catch err
+        err isa ArgumentError || rethrow()
+        @debug "CopilotSDK: event payload does not match its schema; keeping it as a Dict" T exception = err
+        return Dict{String,Any}(data)
+    end
+end
+
+_decode_value(::Type{SessionEvent}, x::AbstractDict) = SessionEvent(x; strict=true)
+_to_json(ev::SessionEvent) = to_dict(ev)
+to_dict(ev::SessionEvent) = merge(_to_json(ev.raw), JsonDict("data" => _to_json(ev.data)))
+isknown(ev::SessionEvent) = ev.data isa CopilotObject
 
 Base.show(io::IO, ev::SessionEvent) = print(io, "SessionEvent(\"", ev.type, "\", ", ev.data, ")")
 

@@ -69,10 +69,34 @@ send(session, "Write a haiku about Julia")         # returns a message id right 
 
 ### Permissions
 
-`on_permission_request(request::Dict, invocation::PermissionInvocation)` decides each
-permission prompt. Return `Dict("kind" => "approve-once")`, `Dict("kind" => "reject", "feedback" => "...")`,
+`on_permission_request(request, invocation::PermissionInvocation)` decides each
+permission prompt. `request` is the typed `Events.PermissionRequest` variant (e.g.
+`request.kind`, or `request["kind"]` as with a `Dict`). Return `Dict("kind" => "approve-once")`, `Dict("kind" => "reject", "feedback" => "...")`,
 `true`/`false`, or `nothing` to leave it unanswered. `approve_all` approves everything.
 If the handler throws, the request is answered with `user-not-available`.
+
+### Typed RPC methods and events
+
+Every public runtime method has a typed wrapper, generated from the runtime's schemas and
+grouped by namespace like upstream's `client.rpc.*` / `session.rpc.*`. Pass a request struct
+from `Rpc`, or its fields as keywords:
+
+```julia
+models = ServerRpc.Models.list(client)                       # -> Rpc.ModelList
+prompts = SessionRpc.Mcp.Prompts.list(session; server_name="docs")
+prompts.prompts[1].name
+
+SessionRpc.Tools.handle_pending_tool_call(session,
+    Rpc.HandlePendingToolCallRequest(; request_id=id, result="done"))
+```
+
+Event payloads are typed too: `ev.data` is the struct from `Events` for the event's type
+(`Events.AssistantMessageData` for `"assistant.message"`), so `ev.data.content` works. Every
+generated struct also reads like the wire `Dict`, so `ev.data["content"]` and `get(ev.data, k, default)`
+keep working. Unknown fields, enum values, union variants and event types are kept
+rather than rejected, so a newer runtime does not break an older SDK; `isknown(x)` tells
+you whether a value is one this version knows. `to_dict(x)` gives the wire form back, and
+`from_dict(T, dict)` decodes one.
 
 ### Anything else
 
@@ -88,10 +112,26 @@ runtime → client requests, and `on_notification(f, client, method)` observes n
 | Sessions | `create_session`, `resume_session`, `send`, `send_and_wait`, `on`, `abort`, `disconnect` |
 | Tools | `Tool`, `define_tool`, `ToolInvocation`, `ToolResult` |
 | Permissions | `approve_all`, `PermissionInvocation` |
+| Typed API | `ServerRpc`, `SessionRpc`, `Rpc`, `Events`, `to_dict`, `from_dict`, `isknown` |
 | Escape hatches | `rpc`, `register_request_handler!`, `on_notification` |
 | Errors | `RpcError`, `ConnectionClosedError`, `CopilotTimeoutError`, `SessionError` |
 
 See the docstrings (`?create_session`) for every option, and [`examples/`](examples) for runnable scripts.
+
+## Generated code
+
+`src/generated/` is generated from the JSON schemas that ship with the Copilot runtime,
+pinned in `gen/schemas.toml`. The schemas are under the runtime's license, so they are
+downloaded rather than committed. To regenerate after bumping the pin:
+
+```sh
+julia --project=gen -e 'using Pkg; Pkg.instantiate()'
+julia --project=gen gen/fetch_schemas.jl   # downloads the release, checks SHA-256, writes gen/schemas/
+julia --project=gen gen/generate.jl
+```
+
+When `gen/schemas/` is present, the test suite also checks that regenerating produces no diff;
+CI runs that check on every push.
 
 ## Testing
 

@@ -67,7 +67,8 @@ const _SESSION_KWARGS_DOC = """
 - `model`: model id, e.g. `"gpt-5"`.
 - `tools`: a vector of [`Tool`](@ref)s the model may call.
 - `available_tools` / `excluded_tools`: allow/deny lists of tool names.
-- `on_permission_request`: `(request::Dict, invocation::PermissionInvocation) -> result`.
+- `on_permission_request`: `(request, invocation::PermissionInvocation) -> result`, where
+  `request` is the typed `Events.PermissionRequest` (it also reads like a `Dict`).
   Return a `Dict` such as `Dict("kind" => "approve-once")` or
   `Dict("kind" => "reject", "feedback" => "...")`, a kind string, `true`/`false`,
   or `nothing` to leave the request unanswered. See [`approve_all`](@ref).
