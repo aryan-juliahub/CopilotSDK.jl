@@ -38,6 +38,10 @@ function _open_session(client::CopilotClient, method::String, session_id::String
         session.workspace_path = _optstr(get(result, "workspacePath", nothing))
         caps = get(result, "capabilities", nothing)
         caps isa AbstractDict && (session.capabilities = _to_json(caps))
+        cb.mcp_auth === nothing ||
+            request(conn, "session.eventLog.registerInterest",
+                    JsonDict("sessionId" => session_id, "eventType" => "mcp.oauth_required");
+                    timeout=client.request_timeout)
         setup.patch === nothing || rpc(session, "session.options.update", setup.patch)
     catch
         @lock client.lock begin
