@@ -497,6 +497,7 @@ function _teardown!(client::CopilotClient; graceful::Bool)
         c, t = client.conn, client.transport
         client.conn = nothing
         client.transport = nothing
+        foreach(s -> s.disconnected = true, values(client.sessions))
         empty!(client.sessions)
         (c, t)
     end
