@@ -254,7 +254,7 @@ function _handle_request(conn::JsonRpcConnection, msg::AbstractDict, token::_Inc
         try
             params = get(msg, "params", nothing)
             result = _run_handler(handler, params === nothing ? JsonDict() : params, token)
-            JsonDict("jsonrpc" => "2.0", "id" => id, "result" => result === nothing ? JsonDict() : result)
+            JsonDict("jsonrpc" => "2.0", "id" => id, "result" => result)
         catch err
             err isa RpcError ? _error_reply(id, err.code, err.message, err.data) :
                 _error_reply(id, -32603, sprint(showerror, err))

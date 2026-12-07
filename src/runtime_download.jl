@@ -1,4 +1,4 @@
-using Downloads
+import Downloads
 using SHA
 using Tar
 using CodecZlib

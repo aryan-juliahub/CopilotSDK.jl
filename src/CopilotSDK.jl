@@ -6,6 +6,7 @@ runtime over JSON-RPC (in-process, stdio or TCP) to run agent sessions with cust
 """
 module CopilotSDK
 
+using Dates
 using JSON
 using UUIDs
 
@@ -20,7 +21,13 @@ export CopilotClient, CopilotSession, SessionEvent, Tool, ToolInvocation, ToolRe
        RuntimeConnection, InProcessRuntimeConnection, SpawnedStdioRuntimeConnection,
        SpawnedTcpRuntimeConnection, TcpRuntimeConnection,
        for_inprocess, for_spawned_stdio, for_spawned_tcp, for_tcp, for_default,
-       download_runtime, RUNTIME_VERSION
+       download_runtime, RUNTIME_VERSION,
+       SessionHooks, CommandDefinition, CommandContext, Attributed, attributed, ToolBinaryResult,
+       report_progress, ToolSet, add_builtin!, add_custom!, add_mcp!, BUILTIN_TOOLS_ISOLATED,
+       list_skills, read_skill, TOOL_SEARCH_TOOL_NAME, send_and_wait_structured,
+       set_model, set_auto_tier, set_fusion_tier, set_tools, get_messages, log_message, capabilities,
+       ui_elicitation, ui_confirm, ui_select, ui_input, get_auth_status, get_session_metadata,
+       get_last_session_id, get_foreground_session_id, set_foreground_session_id, SessionLifecycleEvent
 
 include("jsonrpc.jl")
 include("wire.jl")
@@ -33,6 +40,11 @@ include("transports.jl")
 include("client.jl")
 include("session.jl")
 include("generated/rpc.jl")
+include("options.jl")
+include("callbacks.jl")
+include("session_fs.jl")
+include("host_providers.jl")
+include("session_api.jl")
 include("precompile.jl")
 
 end

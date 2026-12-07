@@ -166,13 +166,14 @@ end
     @test params["sessionId"] == session.session_id
     @test params["model"] == "gpt-5"
     @test params["permissions"] == Dict("request" => true)
-    @test params["events"] == Dict("streaming" => true)
+    @test params["events"] == Dict("streaming" => true, "includeSubAgentStreamingEvents" => true)
     @test params["systemMessage"] == Dict("mode" => "append", "content" => "be brief")
     @test params["tools"]["excludedTools"] == ["bash"]
     @test params["tools"]["search"] == Dict("enabled" => false)
     def = only(params["tools"]["definitions"])
     @test def["name"] == "add" && def["hasHandler"] == true && def["parameters"]["type"] == "object"
-    @test !haskey(params, "interaction")
+    @test params["interaction"] == Dict("requestElicitation" => false, "requestExitPlanMode" => false,
+                                        "requestAutoModeSwitch" => false)
     @test session.workspace_path == "/tmp/ws"
 
     got = Channel{SessionEvent}(Inf)
@@ -391,7 +392,7 @@ end
     @test request_client(rt, "custom.crash", JsonDict())["error"]["code"] == -32603
 
     session = create_session(client; on_user_input_request=(req, inv) -> "answer to " * req["question"])
-    @test next_call(rt, "session.create")["params"]["interaction"] == Dict("requestUserInput" => true)
+    @test next_call(rt, "session.create")["params"]["interaction"]["requestUserInput"] == true
     r = request_client(rt, "userInput.request",
                        JsonDict("sessionId" => session.session_id, "question" => "name?", "requestId" => "u1"))
     @test r["result"] == Dict("answer" => "answer to name?", "wasFreeform" => true)
@@ -427,6 +428,9 @@ include("transports.jl")
 end
 
 include("generated.jl")
+include("session_features.jl")
+include("session_fs.jl")
+include("host_providers.jl")
 include("e2e.jl")
 
 end

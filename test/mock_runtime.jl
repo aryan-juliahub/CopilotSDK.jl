@@ -25,6 +25,8 @@ function MockRuntime(; protocol_version=4)
     rt.handlers["session.detach"] = p -> JsonDict("success" => true)
     rt.handlers["session.tools.handlePendingToolCall"] = p -> JsonDict("success" => true)
     rt.handlers["session.permissions.handlePendingPermissionRequest"] = p -> JsonDict("success" => true)
+    rt.handlers["session.options.update"] = p -> JsonDict()
+    rt.handlers["session.tools.reportProgress"] = p -> nothing
     rt.reader = Threads.@spawn _mock_loop(rt)
     return rt
 end
@@ -117,6 +119,13 @@ function next_call(rt::MockRuntime, method; timeout=5.0)
         msg = take_within(rt.received, timeout)
         get(msg, "method", nothing) == method && return msg
     end
+end
+
+"""Record every call to `method` into a channel, answering with `reply(params)`."""
+function capture!(rt::MockRuntime, method; reply=p -> JsonDict("success" => true))
+    ch = Channel{Any}(Inf)
+    rt.handlers[method] = p -> (put!(ch, p); reply(p))
+    return ch
 end
 
 shutdown(rt::MockRuntime) = (close(rt.from_client); close(rt.to_client))

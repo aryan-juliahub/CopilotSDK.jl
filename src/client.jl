@@ -6,6 +6,34 @@ const GRACEFUL_EXIT_TIMEOUT = Ref(10.0)
 const PROCESS_EXIT_TIMEOUT = Ref(5.0)
 
 """
+    SessionCallbacks
+
+Per-session callbacks registered from `create_session`/`resume_session` options.
+"""
+Base.@kwdef mutable struct SessionCallbacks
+    hooks::Any = nothing
+    elicitation::Any = nothing
+    mcp_auth::Any = nothing
+    exit_plan_mode::Any = nothing
+    auto_mode_switch::Any = nothing
+    auto_mode_recovery::Bool = false
+    shell_authentication::Any = nothing
+    commands::Dict{String,Any} = Dict{String,Any}()
+    transforms::Dict{String,Any} = Dict{String,Any}()
+    skill_provider::Any = nothing
+    memory_store::Any = nothing
+    bearer_token_providers::Dict{String,Any} = Dict{String,Any}()
+    github_token_registration::Union{Nothing,String} = nothing
+    canvas_handler::Any = nothing
+    session_fs_factory::Any = nothing
+    session_fs_provider::Any = nothing
+    open_canvases::Dict{String,Any} = Dict{String,Any}()
+    managed_settings_enabled::Bool = false
+    server_send_and_wait::Bool = true
+    set_tools_lock::ReentrantLock = ReentrantLock()
+end
+
+"""
     CopilotClient(; runtime=for_default(), mode="coding-agent", github_token=nothing,
                     use_logged_in_user=nothing, log_level=nothing, github_client_id=nothing,
                     github_client_secret=nothing, telemetry=nothing, client_info=nothing,
@@ -34,6 +62,17 @@ with those settings instead.
   `integration_name`, `integration_version`), sent on `connect`.
 - `request_timeout`: default timeout in seconds for every RPC (`nothing` waits forever).
 - `streams`: a `(read_io, write_io)` pair to use instead of any runtime, e.g. a test double.
+- `session_fs`: route session storage through your own filesystem: `(; initial_working_directory,
+  session_state_path, conventions="posix"|"windows", capabilities=(; read_file_range, sqlite, binary))`.
+  Each session then needs `state=(; create_session_fs_provider=session -> provider)`. See
+  [`SessionFsProvider`](@ref).
+- `resolve_session_fs_provider`: `session_id -> provider` for storage requests about sessions this
+  client has not opened.
+- `entra`: Microsoft Entra configuration for host sign-in (see [`EntraAuthConfig`](@ref)).
+- `installation_confirmation_handler`: `request -> response` deciding runtime installations.
+- `request_handler`: a [`CopilotRequestHandler`](@ref) that performs the runtime's model HTTP requests.
+- `on_list_models`: `() -> Vector` overriding [`list_models`](@ref).
+- `on_github_telemetry`: `notification -> nothing`, receives forwarded GitHub telemetry events.
 
 An attached runtime ([`for_tcp`](@ref)) rejects `github_token`,
 `use_logged_in_user`, `telemetry` and `log_level`: configure those on the server.
@@ -62,6 +101,16 @@ mutable struct CopilotClient
     notification_handlers::Dict{String,Vector{Any}}
     lifecycle_handlers::Vector{Any}
     protocol_version::Union{Nothing,Int}
+    session_fs::Union{Nothing,Dict{String,Any}}
+    resolve_session_fs_provider::Any
+    entra::Any
+    installation_confirmation_handler::Any
+    copilot_request_handler::Any
+    on_list_models::Any
+    on_github_telemetry::Any
+    github_token_providers::Dict{String,Any}
+    shell_auth_pending::Dict{Tuple{String,String},Any}
+    extras::Dict{Symbol,Any}
 end
 
 _optdict(x) = x === nothing ? nothing : Dict{String,Any}(string(k) => v for (k, v) in pairs(x))
@@ -70,7 +119,10 @@ function CopilotClient(; runtime::Union{Nothing,RuntimeConnection}=nothing, mode
                        github_token=nothing, use_logged_in_user=nothing, log_level=nothing,
                        github_client_id=nothing, github_client_secret=nothing, telemetry=nothing,
                        client_info=nothing, request_timeout=nothing, cli_path=nothing, cli_args=String[],
-                       cwd=nothing, env=nothing, streams=nothing)
+                       cwd=nothing, env=nothing, streams=nothing, session_fs=nothing,
+                       resolve_session_fs_provider=nothing, entra=nothing,
+                       installation_confirmation_handler=nothing, request_handler=nothing,
+                       on_list_models=nothing, on_github_telemetry=nothing)
     mode in ("coding-agent", "empty") || throw(ArgumentError("mode must be \"coding-agent\" or \"empty\""))
     legacy = cli_path !== nothing || !isempty(cli_args) || cwd !== nothing || env !== nothing
     runtime !== nothing && (legacy || streams !== nothing) &&
@@ -102,8 +154,13 @@ function CopilotClient(; runtime::Union{Nothing,RuntimeConnection}=nothing, mode
                            streams === nothing ? nothing : (streams[1], streams[2]),
                            request_timeout === nothing ? nothing : Float64(request_timeout),
                            nothing, nothing, nothing, Dict{String,Any}(), ReentrantLock(), ReentrantLock(), false,
-                           Dict{String,Any}(), Dict{String,Vector{Any}}(), Any[], nothing)
-    client.request_handlers["userInput.request"] = params -> _handle_user_input(client, params)
+                           Dict{String,Any}(), Dict{String,Vector{Any}}(), Any[], nothing,
+                           _session_fs_config(session_fs), resolve_session_fs_provider, entra,
+                           installation_confirmation_handler, request_handler, on_list_models,
+                           on_github_telemetry, Dict{String,Any}(), Dict{Tuple{String,String},Any}(),
+                           Dict{Symbol,Any}())
+    _register_session_callbacks!(client)
+    _register_global_callbacks!(client)
     return client
 end
 
@@ -126,6 +183,7 @@ mutable struct CopilotSession
     disconnected::Bool
     workspace_path::Union{Nothing,String}
     capabilities::Any
+    callbacks::Any
 end
 
 Base.show(io::IO, s::CopilotSession) = print(io, "CopilotSession(\"", s.session_id, "\")")
@@ -195,6 +253,8 @@ function start!(client::CopilotClient)
         _watch_process(transport, conn)
         try
             _handshake(client)
+            _setup_session_fs!(client)
+            _setup_host_providers!(client)
         catch err
             stderr_text = strip(String(transport.stderr))
             _teardown!(client; graceful=false)
@@ -349,6 +409,7 @@ function _connect_params(client::CopilotClient)
         end
         isempty(wire) || (params["clientInfo"] = wire)
     end
+    _host_connect_params!(client, params)
     return params
 end
 
@@ -356,11 +417,13 @@ function _handshake(client::CopilotClient)
     conn = client.conn
     version = try
         result = request(conn, "connect", _connect_params(client); timeout=client.request_timeout)
+        _check_host_connect_result(client, result)
         get(something(result, JsonDict()), "protocolVersion", nothing)
     catch err
         (err isa RpcError && (err.code == -32601 || err.message == "Unhandled method connect")) || rethrow()
         client.github_client_id === nothing ||
             error("This runtime does not support GitHub OAuth client configuration.")
+        client.entra === nothing || error("This runtime does not support Entra client configuration.")
         result = request(conn, "ping", JsonDict("message" => nothing); timeout=client.request_timeout)
         get(something(result, JsonDict()), "protocolVersion", nothing)
     end
@@ -429,6 +492,7 @@ function force_stop!(client::CopilotClient)
 end
 
 function _teardown!(client::CopilotClient; graceful::Bool)
+    _close_host_providers!(client)
     conn, transport = @lock client.lock begin
         c, t = client.conn, client.transport
         client.conn = nothing
@@ -477,7 +541,10 @@ get_status(client::CopilotClient) = _request(client, "status.get")
 
 Models available to the authenticated user, as returned by `models.list`.
 """
-list_models(client::CopilotClient) = get(something(_request(client, "models.list"), JsonDict()), "models", Any[])
+function list_models(client::CopilotClient)
+    (m = _list_models_override(client)) === nothing || return m
+    return get(something(_request(client, "models.list"), JsonDict()), "models", Any[])
+end
 
 """
     list_sessions(client; filter=nothing) -> Vector
@@ -511,13 +578,16 @@ end
 
 """
     on_lifecycle(handler, client) -> unsubscribe
+    on_lifecycle(handler, client, event_type) -> unsubscribe
 
-Call `handler(params::Dict)` for every `session.lifecycle` notification.
-Returns a zero-argument function that removes the handler.
+Call `handler(event::SessionLifecycleEvent)` for every `session.lifecycle` notification,
+or only for those whose `type` equals `event_type` (e.g. `"session.foreground"`). The
+event also reads like the wire `Dict`. Returns a zero-argument function that removes the handler.
 """
-function on_lifecycle(handler, client::CopilotClient)
-    @lock client.lock push!(client.lifecycle_handlers, handler)
-    return () -> @lock client.lock filter!(h -> h !== handler, client.lifecycle_handlers)
+function on_lifecycle(handler, client::CopilotClient, event_type::Union{Nothing,AbstractString}=nothing)
+    entry = event_type === nothing ? handler : (String(event_type) => handler)
+    @lock client.lock push!(client.lifecycle_handlers, entry)
+    return () -> @lock client.lock filter!(h -> h !== entry, client.lifecycle_handlers)
 end
 
 """
@@ -564,8 +634,10 @@ function _handle_notification(client::CopilotClient, method::String, params)
         session = @lock client.lock get(client.sessions, sid, nothing)
         session === nothing || _dispatch_event(session, SessionEvent(ev))
     elseif method == "session.lifecycle"
+        params isa AbstractDict || return
+        ev = SessionLifecycleEvent(params)
         for h in (@lock client.lock copy(client.lifecycle_handlers))
-            _safe_call(h, params)
+            h isa Pair ? (h.first == ev.type && _safe_call(h.second, ev)) : _safe_call(h, ev)
         end
     else
         for h in (@lock client.lock copy(get(client.notification_handlers, method, Any[])))
@@ -580,16 +652,4 @@ function _safe_call(f, args...)
     catch err
         @error "CopilotSDK: handler failed" exception = (err, catch_backtrace())
     end
-end
-
-function _handle_user_input(client::CopilotClient, params)
-    sid = get(params, "sessionId", nothing)
-    session = @lock client.lock get(client.sessions, sid, nothing)
-    session === nothing && throw(RpcError(-32602, "Session not found: $sid"))
-    handler = session.user_input_handler
-    handler === nothing && throw(RpcError(-32601, "No user input handler registered for session $sid"))
-    req = Dict{String,Any}(k => v for (k, v) in params if k != "sessionId")
-    result = Base.invokelatest(handler, req, (; session_id=session.session_id))
-    result isa AbstractString && return JsonDict("answer" => result, "wasFreeform" => true)
-    return result
 end
