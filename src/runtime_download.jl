@@ -119,12 +119,16 @@ end
 function _expected_sha256(version, asset, plat, staging)
     version == RUNTIME_VERSION && haskey(RUNTIME_SHA256, plat) && return RUNTIME_SHA256[plat]
     sums = _fetch(runtime_download_url(version, "SHA256SUMS.txt"), joinpath(staging, "SHA256SUMS.txt"))
-    for line in eachline(sums)
-        parts = split(strip(line))
-        length(parts) == 2 && occursin(r"^[a-fA-F0-9]{64}$", parts[1]) && lstrip(parts[2], '*') == asset &&
-            return lowercase(parts[1])
+    digest = open(sums) do io
+        for line in eachline(io)
+            parts = split(strip(line))
+            length(parts) == 2 && occursin(r"^[a-fA-F0-9]{64}$", parts[1]) && lstrip(parts[2], '*') == asset &&
+                return lowercase(parts[1])
+        end
+        return nothing
     end
-    error("SHA256SUMS.txt does not contain $asset.")
+    digest === nothing && error("SHA256SUMS.txt does not contain $asset.")
+    return digest
 end
 
 const _EXCLUDED_TOP_LEVEL = Set(["app.js", "assets", "changelog.json", "cli-main.js", "copilot", "copilot.exe",
@@ -173,7 +177,8 @@ function _materialize(tarball, plat, dest)
     end
     for (root, _, files) in walkdir(raw), f in files
         src = joinpath(root, f)
-        target = joinpath(dest, bundle_path("package/" * relpath(src, joinpath(raw, "package")), plat))
+        member = join(["package"; splitpath(relpath(src, joinpath(raw, "package")))], "/")
+        target = joinpath(dest, split(bundle_path(member, plat), "/")...)
         ispath(target) && error("Runtime package has two entries for $target")
         mkpath(dirname(target))
         mv(src, target)
