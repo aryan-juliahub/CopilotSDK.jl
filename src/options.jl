@@ -363,6 +363,8 @@ function _session_setup(client, method::String, session_id::String, kwargs)
         isempty(wire) || _deep_merge!(get!(JsonDict, payload, string(name)), wire)
     end
 
+    haskey(payload, "cloud") && cb.skill_provider !== nothing &&
+        throw(ArgumentError("Skill providers are not supported for cloud sessions."))
     _set!(payload, "permissions", "request", setup.permission_handler !== nothing)
     _set!(payload, "interaction", "requestElicitation", cb.elicitation !== nothing)
     _set!(payload, "interaction", "requestExitPlanMode", cb.exit_plan_mode !== nothing)
