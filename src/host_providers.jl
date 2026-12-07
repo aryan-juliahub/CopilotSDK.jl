@@ -445,9 +445,13 @@ end
 function _handle_llm_start(client, params)
     req = from_dict(Rpc.LlmInferenceHttpRequestStartRequest, params)
     state = _llm_state(client)
-    ex = _llm_exchange(state, req.request_id)
-    ex === nothing && throw(RpcError(-32603, "llmInference.httpRequestStart for request $(repr(req.request_id)), which already finished"))
-    ex.start = req
+    ex = @lock state.lock begin
+        ex = _llm_exchange(state, req.request_id)
+        accepted = ex !== nothing && ex.start === nothing
+        accepted && (ex.start = req)
+        accepted ? ex : nothing
+    end
+    ex === nothing && throw(RpcError(-32603, "llmInference.httpRequestStart for request $(repr(req.request_id)), which already started"))
     errormonitor(Threads.@spawn _run_llm_exchange(client, state, ex))
     return JsonDict()
 end
@@ -480,12 +484,19 @@ function _llm_response_chunk(client, ex::_LlmExchange, data; end_=false, error=n
                                                           binary=binary ? true : nothing, end_=end_, error)))
 end
 
-function _llm_fail(client, ex::_LlmExchange, status, message, code=nothing)
-    ex.finished && return
+# Retires the request id before the final chunk goes out, so the runtime can never
+# see the end of a request whose id this client still accepts.
+function _llm_end(client, state::_LlmState, ex::_LlmExchange; error=nothing)
     ex.finished = true
+    _llm_finish!(state, ex.request_id)
+    _llm_response_chunk(client, ex, ""; end_=true, error)
+end
+
+function _llm_fail(client, state::_LlmState, ex::_LlmExchange, status, message, code=nothing)
+    ex.finished && return
     try
         ex.started || _llm_response_start(client, ex, status)
-        _llm_response_chunk(client, ex, ""; end_=true, error=_compact(JsonDict("message" => message, "code" => code)))
+        _llm_end(client, state, ex; error=_compact(JsonDict("message" => message, "code" => code)))
     catch
     end
 end
@@ -493,27 +504,26 @@ end
 function _run_llm_exchange(client, state::_LlmState, ex::_LlmExchange)
     try
         wait(ex.ended)
-        ex.cancelled && return _llm_fail(client, ex, 499, "Request cancelled by runtime", "cancelled")
+        ex.cancelled && return _llm_fail(client, state, ex, 499, "Request cancelled by runtime", "cancelled")
         s = ex.start
         transport = s.transport === nothing ? "http" : string(s.transport)
         transport == "http" ||
-            return _llm_fail(client, ex, 501, "Transport $(repr(transport)) is not supported by CopilotSDK.jl")
+            return _llm_fail(client, state, ex, 501, "Transport $(repr(transport)) is not supported by CopilotSDK.jl")
         req = CopilotHttpRequest(ex.request_id, s.session_id, s.agent_id, s.parent_agent_id, s.agent_invocation_id,
                                  s.interaction_type, s.method, s.url, s.headers, take!(ex.body))
         resp = Base.invokelatest(send_request, client.copilot_request_handler, req)
         resp isa CopilotHttpResponse || error("request handler returned $(typeof(resp)); expected a CopilotHttpResponse")
-        ex.cancelled && return _llm_fail(client, ex, 499, "Request cancelled by runtime", "cancelled")
+        ex.cancelled && return _llm_fail(client, state, ex, 499, "Request cancelled by runtime", "cancelled")
         _llm_response_start(client, ex, resp.status, resp.headers, resp.status_text)
         chunks = resp.body isa Union{AbstractString,AbstractVector{UInt8}} ? (resp.body,) : resp.body
         for chunk in chunks
-            ex.cancelled && return _llm_fail(client, ex, 499, "Request cancelled by runtime", "cancelled")
+            ex.cancelled && return _llm_fail(client, state, ex, 499, "Request cancelled by runtime", "cancelled")
             isempty(chunk) || _llm_response_chunk(client, ex, chunk isa AbstractString ? chunk : Vector{UInt8}(chunk))
         end
-        ex.finished = true
-        _llm_response_chunk(client, ex, ""; end_=true)
+        _llm_end(client, state, ex)
     catch err
-        ex.cancelled ? _llm_fail(client, ex, 499, "Request cancelled by runtime", "cancelled") :
-                       _llm_fail(client, ex, 502, _error_text(err))
+        ex.cancelled ? _llm_fail(client, state, ex, 499, "Request cancelled by runtime", "cancelled") :
+                       _llm_fail(client, state, ex, 502, _error_text(err))
     finally
         _llm_finish!(state, ex.request_id)
     end
