@@ -49,7 +49,7 @@ function auto_mode_switch_flow(ctx)
     completed = next_event(ev -> ev.type == "auto_mode_switch.completed" && ev.data["response"] == "yes",
                            session; timeout=30)
     model_change = next_event(ev -> ev.type == "session.model_change" &&
-                                    ev.data["cause"] == "rate_limit_auto_switch", session; timeout=30)
+                                    get(ev.data, "cause", nothing) == "rate_limit_auto_switch", session; timeout=30)
     idle = next_event(ev -> ev.type == "session.idle", session; timeout=30)
     @test !isempty(send(session, AUTO_MODE_PROMPT))
     @test fetch(requested).type == "auto_mode_switch.requested"
