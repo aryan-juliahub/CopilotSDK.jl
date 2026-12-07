@@ -260,6 +260,7 @@ end
     command_calls = capture!(rt, "session.commands.handlePendingCommand")
     elicit_calls = capture!(rt, "session.ui.handlePendingElicitation")
     oauth_calls = capture!(rt, "session.mcp.oauth.handlePendingRequest")
+    interest_calls = capture!(rt, "session.eventLog.registerInterest"; reply=p -> JsonDict("handle" => "h-1"))
     ran = Channel{Any}(Inf)
     deploy = CommandDefinition("deploy", ctx -> put!(ran, ctx); description="Deploy the app")
     session, p = create_and_capture(client, rt;
@@ -272,6 +273,7 @@ end
     @test Dict("name" => "deploy", "description" => "Deploy the app") in p["interaction"]["commands"]
     @test p["interaction"]["requestElicitation"] === true
     sid = session.session_id
+    @test take_within(interest_calls) == Dict("sessionId" => sid, "eventType" => "mcp.oauth_required")
 
     emit(rt, sid, "command.execute", JsonDict("requestId" => "req-1", "command" => "/deploy production",
                                               "commandName" => "deploy", "args" => "production"))
