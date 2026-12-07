@@ -56,13 +56,15 @@ Read one `Content-Length` framed message body. Returns `nothing` on a clean EOF
 between frames and throws `EOFError` if the stream ends inside a frame.
 """
 function read_frame(io::IO)
+    # Reads only through `readuntil(io, byte)` and `read!`, which hold a `Base.BufferStream`'s
+    # lock; `readline` and `read(io, n)` skip it on some Julia versions and race the writer.
     len = -1
     while true
         if eof(io)
             len < 0 && return nothing
             throw(EOFError())
         end
-        line = rstrip(readline(io), '\r')
+        line = rstrip(String(readuntil(io, UInt8('\n'))), '\r')
         if isempty(line)
             len >= 0 && break
             continue
@@ -72,9 +74,7 @@ function read_frame(io::IO)
             len = parse(Int, strip(value))
         end
     end
-    body = read(io, len)
-    length(body) < len && throw(EOFError())
-    return String(body)
+    return String(read!(io, Vector{UInt8}(undef, len)))
 end
 
 struct _Timeout end
