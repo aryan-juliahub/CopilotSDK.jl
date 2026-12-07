@@ -389,7 +389,10 @@ Send the request to its URL and return the buffered response.
 function forward_request(req::CopilotHttpRequest)
     out = IOBuffer()
     headers = [k => v for (k, vs) in req.headers for v in vs]
-    kw = isempty(req.body) ? (;) : (; input=IOBuffer(req.body))
+    # A request with a body gets its own connection: Downloads cannot rewind an upload,
+    # so curl's resend after a dead pooled connection would send an empty body.
+    kw = isempty(req.body) ? (;) :
+         (; input=IOBuffer(req.body), downloader=Downloads.Downloader(; grace=0))
     resp = Downloads.request(req.url; method=req.method, headers, output=out, throw=false, kw...)
     resp isa Downloads.RequestError && error(resp.message)
     return CopilotHttpResponse(resp.status, take!(out); headers=_multi_headers_pairs(resp.headers))
