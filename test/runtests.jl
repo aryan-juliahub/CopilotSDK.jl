@@ -432,5 +432,8 @@ include("session_features.jl")
 include("session_fs.jl")
 include("host_providers.jl")
 include("e2e.jl")
+if get(ENV, "COPILOT_SDK_E2E", "") in ("1", "true")
+    include("e2e/runtests.jl")
+end
 
 end
