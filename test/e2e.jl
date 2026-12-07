@@ -31,3 +31,53 @@
         end
     end
 end
+
+@testset "real runtime over every transport" begin
+    if get(ENV, "COPILOT_SDK_TEST_REAL_RUNTIME", "") != "1"
+        @info "Skipping real-runtime transport tests: set COPILOT_SDK_TEST_REAL_RUNTIME=1 to download the pinned runtime and run them"
+        @test_skip "COPILOT_SDK_TEST_REAL_RUNTIME not set"
+    else
+        bundle = download_runtime()
+        wrapper = joinpath(bundle, CopilotSDK._wrapper_name())
+        home = mktempdir()
+        function smoke(client)
+            try
+                start!(client)
+                @test client.protocol_version == CopilotSDK.SDK_PROTOCOL_VERSION
+                @test ping(client, "smoke")["protocolVersion"] == CopilotSDK.SDK_PROTOCOL_VERSION
+                @test get_status(client)["version"] == RUNTIME_VERSION
+            finally
+                @test isempty(stop!(client))
+            end
+        end
+        smoke(CopilotClient(; runtime=for_spawned_stdio(; path=wrapper, base_directory=home), request_timeout=60))
+
+        server = CopilotClient(; runtime=for_spawned_tcp(; path=wrapper, base_directory=home), request_timeout=60)
+        try
+            start!(server)
+            port = runtime_port(server)
+            smoke(CopilotClient(; runtime=for_tcp("127.0.0.1", port; connection_token=server.connection_token),
+                                request_timeout=60))
+            wrong = CopilotClient(; runtime=for_tcp("127.0.0.1", port; connection_token="wrong"), request_timeout=60)
+            err = try
+                start!(wrong)
+            catch e
+                e
+            end
+            @test err isa RpcError
+            force_stop!(wrong)
+        finally
+            @test isempty(stop!(server))
+        end
+
+        withenv("COPILOT_CLI_PATH" => nothing) do
+            smoke(CopilotClient(; runtime=for_inprocess(; base_directory=home), request_timeout=60))
+        end
+        withenv("COPILOT_CLI_PATH" => wrapper, "COPILOT_SDK_DEFAULT_CONNECTION" => nothing) do
+            client = CopilotClient(; request_timeout=60)
+            @test client.runtime isa InProcessRuntimeConnection
+            smoke(client)
+            @test client.runtime_source == :environment
+        end
+    end
+end

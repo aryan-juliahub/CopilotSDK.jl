@@ -79,6 +79,39 @@ end
 
 struct _Timeout end
 
+"""
+    CancellableHandler(f)
+
+Wraps a runtime → client request handler so a `\$/cancelRequest` from the
+runtime answers the request at once with error `-32800`. The handler keeps
+running; it can poll [`request_cancelled`](@ref) to stop early.
+"""
+struct CancellableHandler
+    f::Any
+end
+
+mutable struct _IncomingRequest
+    cancelled::Threads.Atomic{Bool}
+    outcome::Channel{Any}
+end
+_IncomingRequest() = _IncomingRequest(Threads.Atomic{Bool}(false), Channel{Any}(2))
+
+"""
+    request_cancelled() -> Bool
+
+Inside a runtime → client request handler, whether the runtime has cancelled
+the request (`\$/cancelRequest`) or the connection has closed.
+"""
+function request_cancelled()
+    token = get(task_local_storage(), :copilot_incoming_request, nothing)
+    return token isa _IncomingRequest && token.cancelled[]
+end
+
+# Methods whose request is cancelled on the peer when the caller stops waiting.
+const CANCEL_ON_TIMEOUT_METHODS = Set(["session.sendAndWait", "session.featureFlags.read", "localModels.watch",
+                                       "feedback.upload.read", "taskAnalytics.classifyTrajectory",
+                                       "session.resume", "host.transports.start", "host.transports.wait"])
+
 mutable struct JsonRpcConnection
     input::IO
     output::IO
@@ -94,13 +127,21 @@ mutable struct JsonRpcConnection
     closed::Bool
     close_reason::String
     on_close::Any
+    exit_reason::Any
+    incoming::Dict{Any,_IncomingRequest}
 end
 
+"""
+    JsonRpcConnection(input, output; request_handlers, notification_handler, on_close, exit_reason)
+
+`exit_reason()`, when given, builds the error message for requests that fail
+because the peer closed the stream, e.g. the runtime's exit code and stderr.
+"""
 function JsonRpcConnection(input::IO, output::IO; request_handlers=Dict{String,Any}(),
-                           notification_handler=(m, p) -> nothing, on_close=nothing)
+                           notification_handler=(m, p) -> nothing, on_close=nothing, exit_reason=nothing)
     JsonRpcConnection(input, output, ReentrantLock(), ReentrantLock(), Dict{Int,Channel{Any}}(), 0,
                       request_handlers, notification_handler, Channel{Tuple{String,Any}}(Inf),
-                      nothing, nothing, false, "", on_close)
+                      nothing, nothing, false, "", on_close, exit_reason, Dict{Any,_IncomingRequest}())
 end
 
 function start(conn::JsonRpcConnection)
@@ -129,6 +170,13 @@ function _read_loop(conn::JsonRpcConnection)
     catch err
         reason = "connection closed: " * sprint(showerror, err)
     finally
+        if conn.exit_reason !== nothing && !isclosed(conn)
+            reason = try
+                string(Base.invokelatest(conn.exit_reason))
+            catch err
+                reason
+            end
+        end
         _mark_closed(conn, reason)
     end
 end
@@ -153,14 +201,50 @@ function _handle_message(conn::JsonRpcConnection, msg::AbstractDict)
         ch === nothing || put!(ch, msg)
     elseif has_method && !haskey(msg, "id")
         params = get(msg, "params", nothing)
-        put!(conn.inbox, (String(msg["method"]), params === nothing ? JsonDict() : params))
+        if msg["method"] == "\$/cancelRequest"
+            _cancel_incoming(conn, params isa AbstractDict ? get(params, "id", nothing) : nothing)
+        else
+            put!(conn.inbox, (String(msg["method"]), params === nothing ? JsonDict() : params))
+        end
     elseif has_method
-        Threads.@spawn _handle_request(conn, msg)
+        token = _IncomingRequest()
+        @lock conn.state_lock conn.incoming[msg["id"]] = token
+        Threads.@spawn _handle_request(conn, msg, token)
     end
     return nothing
 end
 
-function _handle_request(conn::JsonRpcConnection, msg::AbstractDict)
+function _cancel_incoming(conn::JsonRpcConnection, id)
+    id === nothing && return
+    token = @lock conn.state_lock get(conn.incoming, id, nothing)
+    token === nothing && return
+    Threads.atomic_xchg!(token.cancelled, true) || put!(token.outcome, :cancelled)
+    return nothing
+end
+
+function _call_handler(handler, params, token)
+    task_local_storage(:copilot_incoming_request, token) do
+        Base.invokelatest(handler, params)
+    end
+end
+
+function _run_handler(handler, params, token)
+    handler isa CancellableHandler || return _call_handler(handler, params, token)
+    errormonitor(Threads.@spawn begin
+        outcome = try
+            (:ok, _call_handler(handler.f, params, token))
+        catch err
+            (:error, err)
+        end
+        put!(token.outcome, outcome)
+    end)
+    outcome = take!(token.outcome)
+    outcome === :cancelled && throw(RpcError(-32800, "Request cancelled"))
+    outcome[1] === :error && throw(outcome[2])
+    return outcome[2]
+end
+
+function _handle_request(conn::JsonRpcConnection, msg::AbstractDict, token::_IncomingRequest)
     id = msg["id"]
     method = String(msg["method"])
     handler = get(conn.request_handlers, method, nothing)
@@ -169,13 +253,14 @@ function _handle_request(conn::JsonRpcConnection, msg::AbstractDict)
     else
         try
             params = get(msg, "params", nothing)
-            result = Base.invokelatest(handler, params === nothing ? JsonDict() : params)
+            result = _run_handler(handler, params === nothing ? JsonDict() : params, token)
             JsonDict("jsonrpc" => "2.0", "id" => id, "result" => result === nothing ? JsonDict() : result)
         catch err
             err isa RpcError ? _error_reply(id, err.code, err.message, err.data) :
                 _error_reply(id, -32603, sprint(showerror, err))
         end
     end
+    @lock conn.state_lock delete!(conn.incoming, id)
     try
         send_message(conn, reply)
     catch err
@@ -194,10 +279,13 @@ function _mark_closed(conn::JsonRpcConnection, reason::AbstractString)
         conn.close_reason = reason
         chs = collect(values(conn.pending))
         empty!(conn.pending)
-        chs
+        (chs, collect(keys(conn.incoming)))
     end
-    for ch in waiters
+    for ch in waiters[1]
         put!(ch, ConnectionClosedError(reason))
+    end
+    for id in waiters[2]
+        _cancel_incoming(conn, id)
     end
     close(conn.inbox)
     if conn.on_close !== nothing
@@ -221,13 +309,15 @@ function send_message(conn::JsonRpcConnection, message)
 end
 
 """
-    request(conn, method, params; timeout=nothing)
+    request(conn, method, params; timeout=nothing, cancel_on_timeout)
 
 Send a JSON-RPC request and block until its response arrives. Throws `RpcError`
 for an error response, `ConnectionClosedError` if the connection drops first,
-and `CopilotTimeoutError` once `timeout` seconds pass.
+and `CopilotTimeoutError` once `timeout` seconds pass. On timeout the pending
+entry is dropped, and with `cancel_on_timeout` the peer is sent `\$/cancelRequest`.
 """
-function request(conn::JsonRpcConnection, method::AbstractString, params=JsonDict(); timeout=nothing)
+function request(conn::JsonRpcConnection, method::AbstractString, params=JsonDict(); timeout=nothing,
+                 cancel_on_timeout::Bool=method in CANCEL_ON_TIMEOUT_METHODS)
     ch = Channel{Any}(1)
     id = @lock conn.state_lock begin
         conn.closed && throw(ConnectionClosedError(conn.close_reason))
@@ -250,7 +340,16 @@ function request(conn::JsonRpcConnection, method::AbstractString, params=JsonDic
     finally
         timer === nothing || close(timer)
     end
-    msg isa _Timeout && throw(CopilotTimeoutError("Timeout after $(timeout)s waiting for $method"))
+    if msg isa _Timeout
+        if cancel_on_timeout
+            try
+                send_notification(conn, "\$/cancelRequest", JsonDict("id" => id))
+            catch err
+                err isa ConnectionClosedError || rethrow()
+            end
+        end
+        throw(CopilotTimeoutError("Timeout after $(timeout)s waiting for $method"))
+    end
     msg isa Exception && throw(msg)
     if haskey(msg, "error")
         e = msg["error"]

@@ -1,4 +1,4 @@
-# Run with: COPILOT_CLI_PATH=/path/to/copilot julia --project examples/basic.jl
+# Run with: julia --project examples/basic.jl  (fetches the pinned runtime on first use)
 using CopilotSDK
 
 client = CopilotClient()

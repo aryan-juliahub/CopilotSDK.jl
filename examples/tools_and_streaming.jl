@@ -1,4 +1,4 @@
-# Run with: COPILOT_CLI_PATH=/path/to/copilot julia --project examples/tools_and_streaming.jl
+# Run with: julia --project examples/tools_and_streaming.jl  (fetches the pinned runtime on first use)
 using CopilotSDK
 
 weather = define_tool("get_weather", "Get the current weather for a city",

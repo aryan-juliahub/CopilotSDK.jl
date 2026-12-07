@@ -1,57 +1,107 @@
 const SDK_PROTOCOL_VERSION = 4
 const MIN_PROTOCOL_VERSION = 4
 
+const RUNTIME_SHUTDOWN_TIMEOUT = Ref(10.0)
+const GRACEFUL_EXIT_TIMEOUT = Ref(10.0)
+const PROCESS_EXIT_TIMEOUT = Ref(5.0)
+
 """
-    CopilotClient(; cli_path=nothing, cli_args=String[], github_token=nothing,
-                    log_level=nothing, use_logged_in_user=nothing, cwd=nothing,
-                    env=nothing, streams=nothing, request_timeout=nothing)
+    CopilotClient(; runtime=for_default(), mode="coding-agent", github_token=nothing,
+                    use_logged_in_user=nothing, log_level=nothing, github_client_id=nothing,
+                    github_client_secret=nothing, telemetry=nothing, client_info=nothing,
+                    request_timeout=nothing, cli_path=nothing, cli_args=String[], cwd=nothing,
+                    env=nothing, streams=nothing)
 
 A connection to a Copilot runtime.
 
-By default `start!` spawns the runtime binary at `cli_path` (or the
-`COPILOT_CLI_PATH` environment variable) and talks JSON-RPC over its stdio.
+`runtime` says how to reach it (a [`RuntimeConnection`](@ref)). The default is
+[`for_default`](@ref): the runtime's native library loaded in this process,
+unless `COPILOT_SDK_DEFAULT_CONNECTION=stdio`. Passing any of the older
+`cli_path`, `cli_args`, `cwd` or `env` keywords selects a spawned stdio runtime
+with those settings instead.
 
+- `mode`: `"coding-agent"` or `"empty"`. Empty mode sets `COPILOT_DISABLE_KEYTAR`
+  and needs explicit storage (`base_directory` on the connection, or an attached runtime).
 - `github_token`: passed to the runtime via `COPILOT_SDK_AUTH_TOKEN`.
 - `use_logged_in_user`: allow the runtime's stored login; defaults to `true`
   when no `github_token` is given.
 - `log_level`: forwarded as `--log-level`.
-- `cwd`: working directory of the runtime process.
-- `env`: environment for the runtime process; when given it replaces the
-  inherited environment instead of extending it.
-- `streams`: a `(read_io, write_io)` pair to use instead of spawning a process,
-  e.g. for an already-running runtime or a test double.
+- `github_client_id`, `github_client_secret`: a GitHub OAuth app for runtime-managed
+  sign-in, sent on the `connect` handshake.
+- `telemetry`: OpenTelemetry settings (`otlp_endpoint`, `otlp_protocol`, `file_path`,
+  `exporter_type`, `source_name`, `capture_content`) exported to the runtime's environment.
+- `client_info`: the integrating application (`application_name`, `application_version`,
+  `integration_name`, `integration_version`), sent on `connect`.
 - `request_timeout`: default timeout in seconds for every RPC (`nothing` waits forever).
+- `streams`: a `(read_io, write_io)` pair to use instead of any runtime, e.g. a test double.
+
+An attached runtime ([`for_tcp`](@ref)) rejects `github_token`,
+`use_logged_in_user`, `telemetry` and `log_level`: configure those on the server.
 """
 mutable struct CopilotClient
-    cli_path::Union{Nothing,String}
-    cli_args::Vector{String}
+    runtime::Union{Nothing,RuntimeConnection}
+    mode::String
     github_token::Union{Nothing,String}
     log_level::Union{Nothing,String}
     use_logged_in_user::Bool
-    cwd::Union{Nothing,String}
-    env::Union{Nothing,Dict{String,String}}
+    github_client_id::Union{Nothing,String}
+    github_client_secret::Union{Nothing,String}
+    telemetry::Union{Nothing,Dict{String,Any}}
+    client_info::Union{Nothing,Dict{String,Any}}
+    connection_token::Union{Nothing,String}
     streams::Union{Nothing,Tuple{IO,IO}}
     request_timeout::Union{Nothing,Float64}
-    process::Union{Nothing,Base.Process}
-    stderr_buf::IOBuffer
+    transport::Union{Nothing,RuntimeTransport}
+    runtime_source::Union{Nothing,Symbol}
     conn::Union{Nothing,JsonRpcConnection}
     sessions::Dict{String,Any}
     lock::ReentrantLock
+    start_lock::ReentrantLock
+    stopping::Bool
     request_handlers::Dict{String,Any}
     notification_handlers::Dict{String,Vector{Any}}
     lifecycle_handlers::Vector{Any}
     protocol_version::Union{Nothing,Int}
 end
 
-function CopilotClient(; cli_path=nothing, cli_args=String[], github_token=nothing, log_level=nothing,
-                       use_logged_in_user=nothing, cwd=nothing, env=nothing, streams=nothing,
-                       request_timeout=nothing)
-    client = CopilotClient(_optstr(cli_path), String.(cli_args), _optstr(github_token), _optstr(log_level),
+_optdict(x) = x === nothing ? nothing : Dict{String,Any}(string(k) => v for (k, v) in pairs(x))
+
+function CopilotClient(; runtime::Union{Nothing,RuntimeConnection}=nothing, mode="coding-agent",
+                       github_token=nothing, use_logged_in_user=nothing, log_level=nothing,
+                       github_client_id=nothing, github_client_secret=nothing, telemetry=nothing,
+                       client_info=nothing, request_timeout=nothing, cli_path=nothing, cli_args=String[],
+                       cwd=nothing, env=nothing, streams=nothing)
+    mode in ("coding-agent", "empty") || throw(ArgumentError("mode must be \"coding-agent\" or \"empty\""))
+    legacy = cli_path !== nothing || !isempty(cli_args) || cwd !== nothing || env !== nothing
+    runtime !== nothing && (legacy || streams !== nothing) &&
+        throw(ArgumentError("pass either `runtime` or the `cli_path`/`cli_args`/`cwd`/`env`/`streams` keywords, not both"))
+    if runtime === nothing && streams === nothing
+        runtime = legacy ? for_spawned_stdio(; path=cli_path, args=cli_args, env, working_directory=cwd) : for_default()
+    end
+    runtime === nothing || _validate(runtime)
+    if runtime isa TcpRuntimeConnection
+        given = [name for (name, v) in ("github_token" => github_token, "use_logged_in_user" => use_logged_in_user,
+                                        "telemetry" => telemetry, "log_level" => log_level) if v !== nothing]
+        isempty(given) ||
+            throw(ArgumentError("Cannot configure runtime startup options for an attached runtime: " * join(given, ", ")))
+    end
+    blank(s) = s !== nothing && isempty(strip(s))
+    if (github_client_secret !== nothing && github_client_id === nothing) || blank(github_client_id) || blank(github_client_secret)
+        throw(ArgumentError("GitHub OAuth requires a non-blank client ID and, if supplied, a non-blank client secret"))
+    end
+    if mode == "empty" && runtime isa OwnedRuntimeConnection && runtime.base_directory === nothing
+        throw(ArgumentError("CopilotClient(mode=\"empty\") requires a base_directory on the runtime connection " *
+                            "or an attached runtime; empty mode won't fall back to ~/.copilot"))
+    end
+    token = runtime isa SpawnedTcpRuntimeConnection ? something(runtime.connection_token, string(uuid4())) :
+            runtime isa TcpRuntimeConnection ? runtime.connection_token : nothing
+    client = CopilotClient(runtime, String(mode), _optstr(github_token), _optstr(log_level),
                            something(use_logged_in_user, github_token === nothing),
-                           _optstr(cwd), env === nothing ? nothing : Dict{String,String}(string(k) => string(v) for (k, v) in env),
+                           _optstr(github_client_id), _optstr(github_client_secret), _optdict(telemetry),
+                           _optdict(client_info), token,
                            streams === nothing ? nothing : (streams[1], streams[2]),
                            request_timeout === nothing ? nothing : Float64(request_timeout),
-                           nothing, IOBuffer(), nothing, Dict{String,Any}(), ReentrantLock(),
+                           nothing, nothing, nothing, Dict{String,Any}(), ReentrantLock(), ReentrantLock(), false,
                            Dict{String,Any}(), Dict{String,Vector{Any}}(), Any[], nothing)
     client.request_handlers["userInput.request"] = params -> _handle_user_input(client, params)
     return client
@@ -80,11 +130,28 @@ end
 
 Base.show(io::IO, s::CopilotSession) = print(io, "CopilotSession(\"", s.session_id, "\")")
 Base.show(io::IO, c::CopilotClient) =
-    print(io, "CopilotClient(", c.conn === nothing ? "stopped" : "connected", ")")
+    print(io, "CopilotClient(", c.conn === nothing ? "stopped" : isclosed(c.conn) ? "disconnected" : "connected", ")")
+
+"""
+    runtime_port(client) -> Union{Int,Nothing}
+
+The TCP port of the runtime, for TCP connections that are started.
+"""
+runtime_port(client::CopilotClient) = (t = client.transport; t === nothing ? nothing : t.port)
+
+"""
+    runtime_stderr(client) -> String
+
+The last 64 KiB the spawned runtime wrote to stderr, for diagnostics.
+"""
+runtime_stderr(client::CopilotClient) = (t = client.transport; t === nothing ? "" : String(t.stderr))
 
 function _conn(client::CopilotClient)
-    conn = @lock client.lock client.conn
-    (conn === nothing || isclosed(conn)) && return start!(client).conn
+    conn, stopping = @lock client.lock (client.conn, client.stopping)
+    stopping && get(task_local_storage(), :copilot_stopping, nothing) !== client &&
+        throw(ConnectionClosedError("Client is disconnected: stop is in progress"))
+    conn === nothing && return start!(client).conn
+    isclosed(conn) && throw(ConnectionClosedError(conn.close_reason))
     return conn
 end
 
@@ -105,74 +172,195 @@ rpc(client::CopilotClient, method::AbstractString, params=JsonDict(); timeout=cl
 """
     start!(client) -> client
 
-Connect to the runtime (spawning it unless `streams` was given) and run the
-protocol handshake. Called automatically by the first RPC if needed.
+Start or attach to the runtime and run the protocol handshake. Called by the
+first RPC when the client has never started or was stopped. After the runtime
+exits or the connection drops, calls fail with the reason until `start!` is
+called again, which replaces the old runtime with a new one.
 """
 function start!(client::CopilotClient)
-    connected = lock(client.lock) do
-        client.conn !== nothing && !isclosed(client.conn) && return true
-        input, output = client.streams === nothing ? _spawn_runtime(client) : client.streams
-        conn = JsonRpcConnection(input, output;
+    lock(client.start_lock) do
+        conn = @lock client.lock client.conn
+        conn !== nothing && !isclosed(conn) && !_owner_exited(client) && return
+        @lock client.lock client.stopping && throw(ConnectionClosedError("Client is disconnected: stop is in progress"))
+        _teardown!(client; graceful=false)
+        transport = _open_transport(client)
+        conn = JsonRpcConnection(transport.input, transport.output;
                                  request_handlers=client.request_handlers,
-                                 notification_handler=(m, p) -> _handle_notification(client, m, p))
-        client.conn = start(conn)
-        return false
-    end
-    connected && return client
-    try
-        _handshake(client)
-    catch err
-        stderr_text = String(take!(copy(client.stderr_buf)))
-        _shutdown(client)
-        isempty(stderr_text) && rethrow()
-        throw(ErrorException(sprint(showerror, err) * "\nruntime stderr:\n" * stderr_text))
+                                 notification_handler=(m, p) -> _handle_notification(client, m, p),
+                                 exit_reason=transport.exit_reason)
+        @lock client.lock begin
+            client.transport = transport
+            client.conn = start(conn)
+        end
+        _watch_process(transport, conn)
+        try
+            _handshake(client)
+        catch err
+            stderr_text = strip(String(transport.stderr))
+            _teardown!(client; graceful=false)
+            isempty(stderr_text) && rethrow()
+            throw(ErrorException(sprint(showerror, err) * "\nruntime stderr:\n" * stderr_text))
+        end
     end
     return client
 end
 
-function _runtime_command(client::CopilotClient)
-    path = client.cli_path !== nothing ? client.cli_path : get(ENV, "COPILOT_CLI_PATH", nothing)
-    path === nothing && error("No Copilot runtime found: pass `cli_path` or set COPILOT_CLI_PATH")
-    args = copy(client.cli_args)
-    append!(args, ["--headless", "--no-auto-update"])
+function _owner_exited(client::CopilotClient)
+    t = client.transport
+    return t !== nothing && t.stdin_pipe !== nothing && t.process !== nothing && process_exited(t.process)
+end
+
+# A stdio runtime can exit while a descendant still holds its stdout open; fail
+# the connection once the process is gone instead of waiting for an EOF.
+function _watch_process(transport::RuntimeTransport, conn::JsonRpcConnection)
+    proc = transport.process
+    (proc === nothing || transport.stdin_pipe === nothing) && return
+    errormonitor(Threads.@spawn begin
+        wait(proc)
+        timedwait(() -> isclosed(conn), 1.0) == :ok && return
+        _mark_closed(conn, transport.exit_reason())
+    end)
+    return nothing
+end
+
+function _apply_telemetry_env!(env, telemetry)
+    telemetry === nothing && return env
+    env["COPILOT_OTEL_ENABLED"] = "true"
+    for (key, var) in ("otlp_endpoint" => "OTEL_EXPORTER_OTLP_ENDPOINT", "otlp_protocol" => "OTEL_EXPORTER_OTLP_PROTOCOL",
+                       "file_path" => "COPILOT_OTEL_FILE_EXPORTER_PATH", "exporter_type" => "COPILOT_OTEL_EXPORTER_TYPE",
+                       "source_name" => "COPILOT_OTEL_SOURCE_NAME")
+        haskey(telemetry, key) && (env[var] = string(telemetry[key]))
+    end
+    if haskey(telemetry, "capture_content")
+        capture = telemetry["capture_content"] === true
+        env["OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT"] = capture ? "SPAN_ONLY" : "NO_CONTENT"
+        env["OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT"] = string(capture)
+    end
+    return env
+end
+
+function _auth_args(client::CopilotClient, rt::OwnedRuntimeConnection)
+    args = String[]
     client.log_level === nothing || append!(args, ["--log-level", client.log_level])
     client.github_token === nothing || append!(args, ["--auth-token-env", "COPILOT_SDK_AUTH_TOKEN"])
     client.use_logged_in_user || push!(args, "--no-auto-login")
-    push!(args, "--stdio")
-    exe = endswith(path, ".js") ? [something(Sys.which("node"), "node"), path] : [path]
-    env = client.env === nothing ? Dict{String,String}(ENV) : copy(client.env)
-    client.github_token === nothing || (env["COPILOT_SDK_AUTH_TOKEN"] = client.github_token)
-    return Cmd(Cmd([exe; args]); env=env, dir=something(client.cwd, pwd()), windows_hide=true)
+    timeout = rt.session_idle_timeout
+    timeout !== nothing && timeout > 0 && append!(args, ["--session-idle-timeout", string(timeout)])
+    return args
 end
 
-function _spawn_runtime(client::CopilotClient)
-    cmd = _runtime_command(client)
-    inp, out, err = Pipe(), Pipe(), Pipe()
-    proc = run(pipeline(cmd; stdin=inp, stdout=out, stderr=err); wait=false)
-    close(inp.out)
-    close(out.in)
-    close(err.in)
-    client.process = proc
-    buf = client.stderr_buf
-    errormonitor(Threads.@spawn begin
-        try
-            while !eof(err)
-                write(buf, readavailable(err))
-            end
-        catch
+function _runtime_env!(env, client::CopilotClient, rt::OwnedRuntimeConnection)
+    client.github_token === nothing || (env["COPILOT_SDK_AUTH_TOKEN"] = client.github_token)
+    client.mode == "empty" && (env["COPILOT_DISABLE_KEYTAR"] = "1")
+    rt.base_directory === nothing || (env["COPILOT_HOME"] = rt.base_directory)
+    return _apply_telemetry_env!(env, client.telemetry)
+end
+
+"""
+    _runtime_command(client; check=false) -> Cmd
+
+The command line that spawns the runtime for a stdio or spawned TCP connection.
+With `check`, the executable (or `node` for a `.js` entrypoint) must exist.
+"""
+function _runtime_command(client::CopilotClient; check::Bool=false)
+    rt = client.runtime::ChildProcessRuntimeConnection
+    env = _normalize_env(rt.env === nothing ? ENV : rt.env)
+    path, client.runtime_source = resolve_runtime_executable(rt.path, env)
+    args = copy(rt.args)
+    append!(args, ["--headless", "--no-auto-update"])
+    append!(args, _auth_args(client, rt))
+    if rt isa SpawnedStdioRuntimeConnection
+        push!(args, "--stdio")
+    elseif rt.port > 0
+        append!(args, ["--port", string(rt.port)])
+    end
+    cwd = something(rt.working_directory, pwd())
+    exe = check ? _check_executable(path, env, cwd) :
+          endswith(path, ".js") ? [something(Sys.which("node"), "node"), path] : [path]
+    _runtime_env!(env, client, rt)
+    client.mode == "empty" || (env["COPILOT_RUNTIME_PROCESS_FILE_LOGGING"] = "1")
+    client.connection_token === nothing || (env["COPILOT_CONNECTION_TOKEN"] = client.connection_token)
+    return Cmd(Cmd([exe; args]); env=env, dir=cwd, windows_hide=true)
+end
+
+function _inprocess_options(client::CopilotClient, rt::InProcessRuntimeConnection)
+    args = _auth_args(client, rt)
+    integration = strip(get(ENV, "GITHUB_COPILOT_INTEGRATION_ID", ""))
+    isempty(integration) || push!(args, "--cli-login-sync-integration-id=$integration")
+    env = _normalize_env(ENV)
+    rt.base_directory === nothing || (env["COPILOT_CACHE_HOME"] = joinpath(rt.base_directory, "cache"))
+    return args, _runtime_env!(env, client, rt)
+end
+
+function _open_transport(client::CopilotClient)
+    rt = client.runtime
+    rt === nothing && return RuntimeTransport(client.streams...)
+    if rt isa TcpRuntimeConnection
+        sock = _dial(rt.host, rt.port)
+        t = RuntimeTransport(sock, sock)
+        t.host, t.port = rt.host, rt.port
+        return t
+    elseif rt isa InProcessRuntimeConnection
+        lib, entrypoint, client.runtime_source = resolve_runtime_library()
+        args, env = _inprocess_options(client, rt)
+        host = FfiRuntimeHost(lib; args, env, entrypoint)
+        t = RuntimeTransport(host.input, host.output)
+        t.ffi = host
+        return t
+    end
+    cmd = _runtime_command(client; check=true)
+    stdio = rt isa SpawnedStdioRuntimeConnection
+    proc, inp, out, err = _spawn(cmd; stdio)
+    tail = _drain!(_OutputTail(), err)
+    exit_reason = () -> process_exit_error(proc, tail)
+    if stdio
+        t = RuntimeTransport(out, inp)
+        t.process, t.stdin_pipe, t.stderr, t.exit_reason = proc, inp, tail, exit_reason
+        return t
+    end
+    try
+        port = _await_port(proc, out, tail)
+        host = spawned_tcp_host(rt.args)
+        sock = try
+            _dial(host, port)
+        catch e
+            error(sprint(showerror, e) * "\n" * process_exit_error(proc, tail))
         end
-    end)
-    return out, inp
+        t = RuntimeTransport(sock, sock)
+        t.process, t.stderr, t.exit_reason, t.host, t.port = proc, tail, exit_reason, host, port
+        return t
+    catch
+        _terminate(proc; grace=1.0)
+        rethrow()
+    end
+end
+
+function _connect_params(client::CopilotClient)
+    params = JsonDict("supportedTaskKinds" => ["agent", "client", "shell"])
+    client.github_client_id === nothing || (params["githubClientId"] = client.github_client_id)
+    client.github_client_secret === nothing || (params["githubClientSecret"] = client.github_client_secret)
+    client.connection_token === nothing || (params["token"] = client.connection_token)
+    if client.client_info !== nothing
+        wire = JsonDict()
+        for (key, field) in ("application_name" => "editorName", "application_version" => "editorVersion",
+                             "integration_name" => "extensionName", "integration_version" => "extensionVersion")
+            value = get(client.client_info, key, nothing)
+            value === nothing || isempty(string(value)) || (wire[field] = string(value))
+        end
+        isempty(wire) || (params["clientInfo"] = wire)
+    end
+    return params
 end
 
 function _handshake(client::CopilotClient)
     conn = client.conn
     version = try
-        result = request(conn, "connect", JsonDict("supportedTaskKinds" => ["agent", "client", "shell"]);
-                         timeout=client.request_timeout)
+        result = request(conn, "connect", _connect_params(client); timeout=client.request_timeout)
         get(something(result, JsonDict()), "protocolVersion", nothing)
     catch err
         (err isa RpcError && (err.code == -32601 || err.message == "Unhandled method connect")) || rethrow()
+        client.github_client_id === nothing ||
+            error("This runtime does not support GitHub OAuth client configuration.")
         result = request(conn, "ping", JsonDict("message" => nothing); timeout=client.request_timeout)
         get(something(result, JsonDict()), "protocolVersion", nothing)
     end
@@ -188,38 +376,86 @@ end
 """
     stop!(client) -> Vector{Exception}
 
-Disconnect every open session, close the connection and stop the runtime
-process. Returns the errors met while disconnecting sessions (empty on success).
+Graceful shutdown: disconnect every open session, ask an owned runtime to shut
+down (`runtime.shutdown`), let a stdio runtime exit after its stdin closes,
+then close the connection and stop whatever is left of the runtime. Session
+data on disk is kept. Returns the errors met on the way (empty on success).
 """
 function stop!(client::CopilotClient)
     errors = Exception[]
-    sessions = @lock client.lock collect(values(client.sessions))
-    if client.conn !== nothing && !isclosed(client.conn)
-        for s in sessions
-            try
-                disconnect(s)
-            catch err
-                push!(errors, err)
+    @lock client.lock client.stopping = true
+    try
+        task_local_storage(:copilot_stopping, client) do
+            conn = @lock client.lock client.conn
+            if conn !== nothing && !isclosed(conn)
+                for s in (@lock client.lock collect(values(client.sessions)))
+                    try
+                        disconnect(s)
+                    catch err
+                        push!(errors, err)
+                    end
+                end
+                if client.runtime isa OwnedRuntimeConnection
+                    try
+                        request(conn, "runtime.shutdown", JsonDict(); timeout=RUNTIME_SHUTDOWN_TIMEOUT[])
+                    catch err
+                        err isa RpcError && err.code == -32601 || push!(errors, err)
+                    end
+                end
             end
         end
+        _teardown!(client; graceful=true)
+    finally
+        @lock client.lock client.stopping = false
     end
-    _shutdown(client)
     return errors
 end
 
-function _shutdown(client::CopilotClient)
-    conn, proc = @lock client.lock begin
-        c, p = client.conn, client.process
-        client.conn = nothing
-        client.process = nothing
-        empty!(client.sessions)
-        (c, p)
-    end
-    conn === nothing || close(conn)
-    if proc !== nothing
-        timedwait(() -> process_exited(proc), 5.0) == :ok || kill(proc)
+"""
+    force_stop!(client)
+
+Stop at once without graceful cleanup: sessions are dropped without detaching,
+pending requests fail, the connection closes and a spawned runtime is killed.
+Use when [`stop!`](@ref) hangs.
+"""
+function force_stop!(client::CopilotClient)
+    @lock client.lock client.stopping = true
+    try
+        _teardown!(client; graceful=false)
+    finally
+        @lock client.lock client.stopping = false
     end
     return nothing
+end
+
+function _teardown!(client::CopilotClient; graceful::Bool)
+    conn, transport = @lock client.lock begin
+        c, t = client.conn, client.transport
+        client.conn = nothing
+        client.transport = nothing
+        empty!(client.sessions)
+        (c, t)
+    end
+    transport === nothing && (conn === nothing || close(conn); return nothing)
+    proc = transport.process
+    if transport.stdin_pipe !== nothing
+        try
+            close(transport.stdin_pipe)
+        catch
+        end
+        graceful && proc !== nothing && timedwait(() -> process_exited(proc), GRACEFUL_EXIT_TIMEOUT[])
+    end
+    conn === nothing || close(conn)
+    transport.ffi === nothing || dispose(transport.ffi)
+    if proc !== nothing && !process_exited(proc)
+        graceful ? _terminate(proc; grace=PROCESS_EXIT_TIMEOUT[]) : _kill_now(proc)
+    end
+    return nothing
+end
+
+function _kill_now(proc::Base.Process)
+    kill(proc, Base.SIGKILL)
+    timedwait(() -> process_exited(proc), PROCESS_EXIT_TIMEOUT[])
 end
 
 """
@@ -296,20 +532,28 @@ function on_notification(handler, client::CopilotClient, method::AbstractString)
 end
 
 """
-    register_request_handler!(client, method, handler)
+    register_request_handler!(client, method, handler; cancellable=false)
+    register_request_handler!(handler, client, method; cancellable=false)
 
 Answer runtime → client requests named `method` with `handler(params)`. The
 return value becomes the JSON-RPC result; a thrown `RpcError` is sent as-is and
 any other exception becomes a `-32603` error. Requests with no handler get
 `-32601` (method not found). Pass `nothing` to remove a handler.
+
+With `cancellable=true`, a `\$/cancelRequest` from the runtime answers the
+request at once with `-32800` (request cancelled); the handler can poll
+[`request_cancelled`](@ref) to stop its work early.
 """
-function register_request_handler!(client::CopilotClient, method::AbstractString, handler)
+function register_request_handler!(client::CopilotClient, method::AbstractString, handler; cancellable::Bool=false)
     @lock client.lock begin
         handler === nothing ? delete!(client.request_handlers, method) :
-            (client.request_handlers[String(method)] = handler)
+            (client.request_handlers[String(method)] = cancellable ? CancellableHandler(handler) : handler)
     end
     return nothing
 end
+
+register_request_handler!(handler::Function, client::CopilotClient, method::AbstractString; cancellable::Bool=false) =
+    register_request_handler!(client, method, handler; cancellable)
 
 function _handle_notification(client::CopilotClient, method::String, params)
     if method == "session.event"

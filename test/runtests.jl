@@ -411,6 +411,8 @@ end
     shutdown(rt)
 end
 
+include("transports.jl")
+
 @testset "resume_session" begin
     rt, client = connected_client()
     session = resume_session(client, "existing-id"; model="gpt-5")
